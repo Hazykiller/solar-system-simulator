@@ -522,11 +522,11 @@ def on_motion(event):
     dx *= scale
     dy *= scale
 
-    if drag_z:
-        positions[selected, 2] += dy
-    else:
-        positions[selected, 0] += dx
-        positions[selected, 1] += dy
+    offset = [0, 0, dy] if drag_z else [dx, dy, 0]
+    candidate = positions[selected] + offset
+    if np.any(np.all(np.delete(positions, selected, axis=0) == candidate, axis=1)):
+        return
+    positions[selected] = candidate
     acc = grav_acc(positions, masses)
 
 
