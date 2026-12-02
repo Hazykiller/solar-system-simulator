@@ -301,6 +301,9 @@ def refresh_hill(elems):
     hill_line.set_3d_properties(z)
 
 
+edit_message = ""
+
+
 def refresh_info():
     global sizes
 
@@ -327,6 +330,8 @@ def refresh_info():
         lines.append(f"Eccentricity e: {e:.3f}")
         lines.append(f"Inclination i: {inc:.2f}°")
 
+    if edit_message:
+        lines.append(edit_message)
     info_text.set_text("\n".join(lines))
     refresh_hill(elems)
 
@@ -360,6 +365,18 @@ def toggle_edit_panel(_event):
     fig.canvas.draw_idle()
 
 
+def position_is_occupied(index, candidate):
+    other_positions = np.delete(positions, index, axis=0)
+    return np.any(np.all(other_positions == candidate, axis=1))
+
+
+def set_edit_message(message):
+    global edit_message
+    edit_message = message
+    refresh_info()
+    fig.canvas.draw_idle()
+
+
 def apply_changes(_event):
     global acc
     i = selected
@@ -372,15 +389,14 @@ def apply_changes(_event):
             raise ValueError("Enter three coordinates per vector")
         if not np.isfinite([*pos, *vel, mass]).all() or mass <= 0:
             raise ValueError("Use finite values and positive mass")
-        if np.any(np.all(np.delete(positions, i, axis=0) == pos, axis=1)):
+        if position_is_occupied(i, pos):
             raise ValueError("Bodies cannot occupy the same position")
     except ValueError as error:
-        info_text.set_text(str(error))
-        fig.canvas.draw_idle()
+        set_edit_message(str(error))
         return
     positions[i], velocities[i], masses[i] = pos, vel, mass
     acc = grav_acc(positions, masses)
-    refresh_info()
+    set_edit_message("")
 
 
 def reset_body(_event):
@@ -389,11 +405,14 @@ def reset_body(_event):
 
     # only reset original solar-system bodies
     if i < n_initial:
+        if position_is_occupied(i, initial_positions[i]):
+            set_edit_message("Cannot reset: another body occupies the initial position.")
+            return
         positions[i] = initial_positions[i]
         velocities[i] = initial_velocities[i]
         masses[i] = initial_masses[i]
         acc = grav_acc(positions, masses)
-        refresh_info()
+        set_edit_message("")
         if edit_visible:
             fill_edit_boxes()
 
@@ -412,9 +431,10 @@ def reset_solar_system(_event):
     """
     global names, masses, colors, positions, velocities, max_r, acc
     global trail_history
-    global saturn_idx, axis_lim, selected, total_E, total_L
+    global saturn_idx, axis_lim, selected, total_E, total_L, edit_message
     selected = min(selected, n_initial - 1)
     total_E = total_L = None
+    edit_message = ""
 
     # restore originals
     names = initial_names.copy()
@@ -476,14 +496,14 @@ def on_pick(event):
     if event.artist is not scatter or not len(event.ind):
         return
     selected = int(event.ind[0])
-    refresh_info()
+    set_edit_message("")
     if edit_visible:
         fill_edit_boxes()
 
 
 def on_button_press(event):
     global dragging, drag_z, last_mouse_xy
-    if event.inaxes is not ax:
+    if event.inaxes is not ax or event.xdata is None or event.ydata is None:
         return
     if event.button == 3 and event.key == "shift":
         dragging, drag_z = True, False
@@ -524,7 +544,7 @@ def on_motion(event):
 
     offset = [0, 0, dy] if drag_z else [dx, dy, 0]
     candidate = positions[selected] + offset
-    if np.any(np.all(np.delete(positions, selected, axis=0) == candidate, axis=1)):
+    if position_is_occupied(selected, candidate):
         return
     positions[selected] = candidate
     acc = grav_acc(positions, masses)
