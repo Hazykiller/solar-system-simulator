@@ -15,3 +15,8 @@ jobs:
           cd astro-sims
           python -m pip install -r requirements.txt
           MPLBACKEND=Agg python -m unittest -v
+      - name: Launch the documented simulator entry point
+        working-directory: astro-sims
+        env:
+          MPLBACKEND: Agg
+        run: timeout 30s python orbit_sim.py
