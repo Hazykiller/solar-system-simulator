@@ -5,7 +5,7 @@ from matplotlib.widgets import Button, TextBox
 from collections import deque
 
 # Units: AU, years, solar masses
-G = 4 * np.pi**2
+from dynamics import G, advance, grav_acc, system_energy_L
 DT = 0.003
 
 TRAIL_LENGTH = 80
@@ -60,41 +60,6 @@ def init_bodies():
     )
 
 
-def grav_acc(positions, masses):
-    n = positions.shape[0]
-    a = np.zeros_like(positions)
-
-    for i in range(n):
-        r_vec = positions - positions[i]
-        r = np.linalg.norm(r_vec, axis=1)
-        r[i] = np.inf
-        inv_r3 = 1.0 / (r**3)
-        inv_r3[i] = 0.0
-        a[i] = (G * masses[:, None] * r_vec * inv_r3[:, None]).sum(axis=0)
-
-    return a
-
-
-def system_energy_L(positions, velocities, masses):
-    v2 = np.sum(velocities**2, axis=1)
-    kinetic = 0.5 * np.sum(masses * v2)
-
-    potential = 0.0
-    n = positions.shape[0]
-    for i in range(n):
-        dr = positions[i + 1 :] - positions[i]
-        if dr.size == 0:
-            continue
-        r = np.linalg.norm(dr, axis=1)
-        potential -= G * masses[i] * np.sum(masses[i + 1 :] / r)
-
-    L_vec = np.zeros(3)
-    for i in range(n):
-        L_vec += np.cross(positions[i], masses[i] * velocities[i])
-
-    return kinetic + potential, np.linalg.norm(L_vec)
-
-
 def orbital_elements(i, positions, velocities, masses):
     if i == 0:
         return None
@@ -116,7 +81,7 @@ def orbital_elements(i, positions, velocities, masses):
     e = np.linalg.norm(e_vec)
     eps = 0.5 * v_norm**2 - mu / r_norm
     a = np.inf if eps >= 0 else -mu / (2 * eps)
-    inc = np.degrees(np.arccos(h_vec[2] / h))
+    inc = np.degrees(np.arccos(np.clip(h_vec[2] / h, -1, 1)))
 
     return a, e, inc
 
@@ -336,12 +301,15 @@ def refresh_hill(elems):
     hill_line.set_3d_properties(z)
 
 
+edit_message = ""
+
+
 def refresh_info():
     global sizes
 
     i = selected
     speed = np.linalg.norm(velocities[i])
-    r = np.linalg.norm(positions[i])
+    r = np.linalg.norm(positions[i] - positions[0])
 
     lines = [
         f"Body: {names[i]}",
@@ -362,6 +330,8 @@ def refresh_info():
         lines.append(f"Eccentricity e: {e:.3f}")
         lines.append(f"Inclination i: {inc:.2f}°")
 
+    if edit_message:
+        lines.append(edit_message)
     info_text.set_text("\n".join(lines))
     refresh_hill(elems)
 
@@ -395,36 +365,38 @@ def toggle_edit_panel(_event):
     fig.canvas.draw_idle()
 
 
+def position_is_occupied(index, candidate):
+    other_positions = np.delete(positions, index, axis=0)
+    return np.any(np.all(other_positions == candidate, axis=1))
+
+
+def set_edit_message(message):
+    global edit_message
+    edit_message = message
+    refresh_info()
+    fig.canvas.draw_idle()
+
+
 def apply_changes(_event):
     global acc
     i = selected
 
-    # position
     try:
-        vals = [float(s) for s in pos_box.text.replace(" ", "").split(",")]
-        if len(vals) == 3:
-            positions[i] = vals
-    except ValueError:
-        pass
-
-    # velocity
-    try:
-        vals = [float(s) for s in vel_box.text.replace(" ", "").split(",")]
-        if len(vals) == 3:
-            velocities[i] = vals
-    except ValueError:
-        pass
-
-    # mass
-    try:
-        m_val = float(mass_box.text.strip())
-        if m_val > 0:
-            masses[i] = m_val
-    except ValueError:
-        pass
-
+        pos = np.array([float(v) for v in pos_box.text.split(",")])
+        vel = np.array([float(v) for v in vel_box.text.split(",")])
+        mass = float(mass_box.text)
+        if pos.shape != (3,) or vel.shape != (3,):
+            raise ValueError("Enter three coordinates per vector")
+        if not np.isfinite([*pos, *vel, mass]).all() or mass <= 0:
+            raise ValueError("Use finite values and positive mass")
+        if position_is_occupied(i, pos):
+            raise ValueError("Bodies cannot occupy the same position")
+    except ValueError as error:
+        set_edit_message(str(error))
+        return
+    positions[i], velocities[i], masses[i] = pos, vel, mass
     acc = grav_acc(positions, masses)
-    refresh_info()
+    set_edit_message("")
 
 
 def reset_body(_event):
@@ -433,13 +405,23 @@ def reset_body(_event):
 
     # only reset original solar-system bodies
     if i < n_initial:
+        if position_is_occupied(i, initial_positions[i]):
+            set_edit_message("Cannot reset: another body occupies the initial position.")
+            return
         positions[i] = initial_positions[i]
         velocities[i] = initial_velocities[i]
         masses[i] = initial_masses[i]
         acc = grav_acc(positions, masses)
-        refresh_info()
+        set_edit_message("")
         if edit_visible:
             fill_edit_boxes()
+
+
+def redraw_bodies():
+    global scatter, base_sizes
+    base_sizes = np.array([marker_size(name) for name in names], dtype=float)
+    scatter.remove()
+    scatter = ax.scatter(*positions.T, s=base_sizes, c=colors, depthshade=True, picker=True)
 
 
 def reset_solar_system(_event):
@@ -448,10 +430,11 @@ def reset_solar_system(_event):
     reset trails, labels, masses, and axes.
     """
     global names, masses, colors, positions, velocities, max_r, acc
-    global initial_positions, initial_velocities, initial_masses
-    global initial_names, initial_colors, n_initial
-    global base_sizes, scatter, labels, trail_history, trail_lines
-    global saturn_idx, axis_lim
+    global trail_history
+    global saturn_idx, axis_lim, selected, total_E, total_L, edit_message
+    selected = min(selected, n_initial - 1)
+    total_E = total_L = None
+    edit_message = ""
 
     # restore originals
     names = initial_names.copy()
@@ -462,8 +445,6 @@ def reset_solar_system(_event):
     max_r = max(np.linalg.norm(positions[i]) for i in range(len(names)) if names[i] != "Sun")
     acc = grav_acc(positions, masses)
 
-    n_initial = len(names)
-
     # reset axis limits
     lim_local = max_r * 1.1
     axis_lim = lim_local
@@ -471,20 +452,7 @@ def reset_solar_system(_event):
     ax.set_ylim(-lim_local, lim_local)
     ax.set_zlim(-lim_local, lim_local)
 
-    # scatter and sizes
-    base_sizes = np.array([marker_size(nm) for nm in names], float)
-
-    scatter.remove()
-    scatter_new = ax.scatter(
-        positions[:, 0],
-        positions[:, 1],
-        positions[:, 2],
-        s=base_sizes,
-        c=colors,
-        depthshade=True,
-        picker=True,
-    )
-    globals()["scatter"] = scatter_new
+    redraw_bodies()
 
     # labels
     for txt in labels:
@@ -518,6 +486,8 @@ def reset_solar_system(_event):
 
     refresh_ring()
     refresh_info()
+    if edit_visible:
+        fill_edit_boxes()
     fig.canvas.draw_idle()
 
 
@@ -526,14 +496,14 @@ def on_pick(event):
     if event.artist is not scatter or not len(event.ind):
         return
     selected = int(event.ind[0])
-    refresh_info()
+    set_edit_message("")
     if edit_visible:
         fill_edit_boxes()
 
 
 def on_button_press(event):
     global dragging, drag_z, last_mouse_xy
-    if event.inaxes is not ax:
+    if event.inaxes is not ax or event.xdata is None or event.ydata is None:
         return
     if event.button == 3 and event.key == "shift":
         dragging, drag_z = True, False
@@ -553,7 +523,7 @@ def on_button_release(event):
 
 
 def on_motion(event):
-    global last_mouse_xy
+    global last_mouse_xy, acc
     if not dragging or event.inaxes is not ax:
         return
     if event.xdata is None or event.ydata is None:
@@ -572,11 +542,12 @@ def on_motion(event):
     dx *= scale
     dy *= scale
 
-    if drag_z:
-        positions[selected, 2] += dy
-    else:
-        positions[selected, 0] += dx
-        positions[selected, 1] += dy
+    offset = [0, 0, dy] if drag_z else [dx, dy, 0]
+    candidate = positions[selected] + offset
+    if position_is_occupied(selected, candidate):
+        return
+    positions[selected] = candidate
+    acc = grav_acc(positions, masses)
 
 
 def on_scroll(event):
@@ -604,7 +575,7 @@ def on_pause(_event):
 
 def on_add_foreign(_event):
     global names, masses, colors, positions, velocities, acc
-    global base_sizes, scatter, axis_lim, trail_history, trail_lines
+    global axis_lim
 
     spawn_r = max_r * 1.2
     angle = np.random.rand() * 2 * np.pi
@@ -624,19 +595,8 @@ def on_add_foreign(_event):
     )
     trail_lines.append(line)
 
-    base_sizes = np.array([marker_size(n) for n in names], float)
-
-    scatter.remove()
-    new_scatter = ax.scatter(
-        positions[:, 0],
-        positions[:, 1],
-        positions[:, 2],
-        s=base_sizes,
-        c=colors,
-        depthshade=True,
-        picker=True,
-    )
-    globals()["scatter"] = new_scatter
+    labels.append(ax.text(*pos0, names[-1], color="white", fontsize=8))
+    redraw_bodies()
 
     r = np.linalg.norm(pos0)
     if r > axis_lim:
@@ -652,10 +612,7 @@ def step():
     global positions, velocities, acc, total_E, total_L
 
     if not paused:
-        velocities += 0.5 * DT * acc
-        positions += velocities * DT
-        acc = grav_acc(positions, masses)
-        velocities += 0.5 * DT * acc
+        acc = advance(positions, velocities, masses, acc, DT)
 
     total_E, total_L = system_energy_L(positions, velocities, masses)
 
